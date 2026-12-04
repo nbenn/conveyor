@@ -16,7 +16,7 @@ It builds on the Claude Code plugins in [nbenn/skills](https://github.com/nbenn/
 
 - Merging without a human. Every merge into a default branch needs an approving review by a member.
 - Replacing the skills. conveyor calls them; their knowledge stays in one place.
-- A general platform. This serves the operator's repos and Cynkra's, on the operator's homelab first and Infomaniak later.
+- A general platform. conveyor serves one operator's repos across a few owners (a personal account and an organization), on infrastructure the operator controls.
 
 ## Principles
 
@@ -80,35 +80,94 @@ new ──► triage ──► rejected / duplicate                             
 ```
 GitHub (issues, PRs, Project, labels)
       ▲        │
-      │ writes │ polls (outbound only)
+      │ writes │ polls; webhooks only as wake-up hints
       │        ▼
-   ┌────────────────────┐        ┌─────────────────────────────┐
-   │ controller         │ starts │ runs (one per stage/issue)  │
-   │ - poll & reconcile ├───────►│ Coder workspace or k8s Job  │
-   │ - schedule (quota) │        │ claude -p / Agent SDK       │
-   │ - merge chains     │◄───────┤ + skills, headless variants │
-   └────────────────────┘ result └─────────────────────────────┘
+   ┌────────────────────┐  create/attach/destroy  ┌──────────────────────────┐
+   │ controller         ├────────────────────────►│ sandbox provider         │
+   │ - reconcile        │                         │ one isolated VM per run  │
+   │ - schedule (quota) │◄────────────────────────┤ runner + claude + skills │
+   │ - merge chains     │     structured result   └────────────┬─────────────┘
+   │ - mint tokens      │                                      │ all egress
+   └────────────────────┘                         ┌────────────▼─────────────┐
+                                                  │ egress proxy             │
+                                                  │ allowlist, injects model │
+                                                  │ credentials, meters use  │
+                                                  └──────────────────────────┘
 ```
 
 ### Controller
 
-A single long-running process in the homelab k8s cluster. It polls GitHub (no inbound access needed) and reconciles: for each item in the Project, it compares the stage with what GitHub shows (labels, blockers, reviews, CI) and starts the next run when one is due.
+One long-running process, a single replica. It is level-triggered: it repeatedly reads the state of every tracked item from GitHub, computes the next action from that state alone, and performs it. Webhooks, where the controller is reachable from the internet, only shorten the wait until the next pass; a periodic full pass catches anything missed. Because every action follows from GitHub state, a restart loses nothing.
 
-It is a poller and not GitHub Actions on self-hosted runners for two reasons. It can schedule around quota windows, which Actions cannot. And contributors' code never runs on a runner they can trigger.
+It is a controller of its own and not GitHub Actions on self-hosted runners for two reasons. It can schedule around quota windows, which Actions cannot. And contributors' code never runs on a runner they can trigger.
 
 Its jobs:
 
-- **Reconcile stages** from GitHub state.
-- **Schedule runs** from a priority queue, within each account's budget (see [Budgets](#budgets-and-models)).
-- **Claim work** by assigning the conveyor bot to the issue; **recover** from crashes by re-queueing items in `implementing` whose start time is too old.
-- **Run merge chains** (see [Merge chains](#merge-chains)).
+- **Read state:** Project items and their fields, issue timelines (who applied which label), blocked-by links, PR reviews and checks. Through GraphQL, with conditional requests to stay within the API rate limits.
+- **Decide the next action** per item: a pure function from item state to action (start a run, move a stage, merge, escalate, nothing). This function is where the lifecycle lives, and it can be tested without GitHub or a sandbox.
 - **Enforce trust rules** before any run that acts (see [Trust and security](#trust-and-security)).
+- **Schedule runs** from a priority queue: within each account's budget (see [Budgets](#budgets-and-models)), at most one run per issue, and a concurrency limit per repo and overall.
+- **Run the run lifecycle:** create a sandbox from a template, hand it its inputs and credentials, enforce a timeout, collect the result, write it back, destroy the sandbox (or keep it, for a handover).
+- **Mint credentials:** short-lived GitHub App installation tokens, scoped per run to the repos and permissions its stage needs.
+- **Claim work** by assigning the conveyor bot to the issue; **recover** after a crash by re-queueing items in `implementing` whose start time is too old and whose sandbox is gone.
+- **Run merge chains** (see [Merge chains](#merge-chains)).
+- **Report on itself:** metrics (queue length, runs by outcome, spend per account), logs, and a status view.
+
+What it needs:
+
+- a place to run one container with outbound access to GitHub, the sandbox provider's API, and the egress proxy. A small VM is enough; it needs no orchestrator. The controller and the egress proxy can share it;
+- a GitHub App (app ID and private key) installed on each owner;
+- a secret store for the App key, the model credentials and the proxy's configuration;
+- no database: state is in GitHub, and live quota state is rebuilt from run results.
 
 ### Runs
 
-Each run gets a fresh workspace with the repo(s) checked out, a short-lived token scoped to its stage, the skills installed, and a model account chosen by the controller. A run ends with a structured result (verdict, outputs, reason for escalation, tokens used) that the controller writes back to GitHub.
+A run is one stage of one issue: a triage, an approach, an implementation, a review. Each run gets a sandbox of its own:
 
-Lean: run everything in Coder workspaces, so any run can be taken over without a separate path for handover. Fall back to k8s Jobs with a persistent volume for the transcript if Coder's API doesn't fit headless use.
+- **Isolation at the level of a VM.** Runs execute code from the repos, including contributions, and act on untrusted text. A container sharing the host kernel isn't enough.
+- **Docker inside the sandbox.** Some workloads build or run containers. In a VM that is ordinary Docker; in a container it would need privileged Docker-in-Docker, which defeats the isolation.
+- **An image with the toolchain:** git, `gh`, Node and the Claude Code CLI or Agent SDK, the skills, and the languages the repos need (R with its system libraries, for example). One base image, with per-project layers where needed.
+- **Caches** for package libraries and git objects, mounted read-only and shared between runs. Installing dependencies from scratch is the slowest part of a run otherwise.
+- **The run's inputs:** the repo(s) checked out on the right branch, the triage context, the approach note, and a GitHub token scoped to the stage.
+- **A runner** inside the sandbox: a small program that runs the stage's headless skill through the Agent SDK and returns a structured result.
+- **Lifetime:** minutes for triage and review, up to a few hours for implementation. A handover keeps the sandbox, its disk and the session transcript until the operator has taken over or a time limit passes; the operator attaches to it and continues with `claude --resume`.
+
+Runs are long and few: dozens a day, each lasting minutes to hours. A start-up time of tens of seconds doesn't matter, so the choice of sandbox can favour simplicity and isolation over start-up speed.
+
+How many runs go at once is limited by the model budgets, not by compute: a subscription sustains a handful of concurrent implementation runs. Scaling therefore means creating VMs on demand up to that limit, which an IaaS API does without a cluster.
+
+### Sandbox providers
+
+The controller talks to sandboxes through one small interface: create from a template with inputs and credentials, attach, read the result, destroy.
+
+**The default is an ephemeral VM per run, created through an IaaS API** (OpenStack, Proxmox, or a cloud provider's API):
+
+- full VM isolation, and Docker inside works as on any host;
+- no nested virtualization needed, so it runs on any cloud that offers VMs by API;
+- the image is a VM template baked from the same definition as the toolchain image (for example with Packer), with caches on a shared volume or object storage;
+- a handover keeps the VM; the operator reaches it over SSH through a bastion;
+- optionally a small pool of booted VMs, if start-up time ever matters.
+
+The VMs sit on a private network whose only route out is the [egress proxy](#egress-proxy), enforced by the IaaS layer (security groups, or a dedicated bridge with a firewall).
+
+Long-lived hosts that run several sandboxes each don't avoid this: containers on them would need privileged Docker-in-Docker, and VMs on them would need nested virtualization.
+
+Other providers fit behind the same interface, if their trade-offs ever pay off:
+
+| Provider | Isolation | Needs | When |
+|---|---|---|---|
+| Kubernetes with a microVM runtime (Kata Containers), through `kubernetes-sigs/agent-sandbox` | microVM per pod; Docker inside works | nodes with `/dev/kvm` | Where a cluster with KVM exists anyway and faster start-up or warm pools help. |
+| Kubernetes with gVisor | user-space kernel | nothing special | Runs that need no Docker, on managed Kubernetes without KVM. |
+| Firecracker through a sandbox service of its own | microVM | hosts with `/dev/kvm` | Many short runs; not this workload. |
+| A workspace manager such as Coder, with templates for any of the above | depends on template | the workspace manager | If its attach and IDE access make handover better than SSH. |
+
+### Egress proxy
+
+Every sandbox reaches the outside only through a proxy that:
+
+- allows GitHub, the model providers and package mirrors, and nothing else;
+- **injects the model credentials**, so that a sandbox never holds a long-lived token it could leak to an issue author's prompt injection. The subscription token is valid for a year; it must not sit inside a sandbox. (Verify that the CLI and Agent SDK work with a placeholder credential replaced by the proxy.)
+- meters model usage per run, which feeds the budgets and the Cost field.
 
 ### Headless skill variants
 
@@ -223,33 +282,31 @@ The repos are public. Anyone can open issues and comment; most activity is the o
 - **Untrusted text:** the implementing run works from the triage annotation, the issue body and comments by trusted authors only, never from the raw thread.
 - **Outsiders' PRs:** fork workflows require approval for all outside contributors, not only first-time ones. Approving means running their code (tests, build scripts, `.Rprofile`), so the review pass reads it first and flags anything touching workflows, build or test setup, or the network. No workflow uses `pull_request_target` with a checkout of the PR head.
 - **Tokens:** a GitHub App, with short-lived installation tokens scoped per stage: triage can comment and label; implementation can push branches and open PRs; only the controller can merge, and only what branch protection allows.
-- **Isolation:** runs in their own namespace, with network policy allowing GitHub, the model providers and package mirrors, and nothing in the rest of the homelab.
+- **Isolation:** each run in a VM of its own (see [Sandbox providers](#sandbox-providers)), with all egress through the [egress proxy](#egress-proxy) and no route to anything else on the network it runs in.
+- **Credentials:** sandboxes hold only short-lived, scoped GitHub tokens. Model credentials stay in the egress proxy.
 
 ## Budgets and models
 
-Two accounts, each with two budgets:
+conveyor is configured with one or more accounts, each mapped to the repo owners it pays for: typically an individual Claude plan for personal repos and a team seat for an organization's. Each account has two budgets:
 
-| | Subscription (plan login) | Monthly API credits (API key) |
-|---|---|---|
-| Ultra (personal) | the largest quota | $200/month |
-| Team Premium seat (Cynkra) | its own quota | $100 into Cynkra's pool (cap $500), shared with colleagues |
+- **Subscription limits** (plan login): the plan's 5-hour and weekly windows, shared with the operator's interactive use.
+- **Monthly API credits** (API key from the Console organization linked to the plan), on plans that include them. Separate from the plan limits; requests stop when they run out. On a team plan the credits are pooled, so other members draw from the same balance.
 
-As of the support articles dated 30 October 2026, the Agent SDK and `claude -p` signed in with a plan draw from that plan's limits, and the monthly credits work with an API key from the Console organization linked to the plan. Runs of the Claude Code GitHub Action count as Claude Code usage and are not covered by the credits. Recheck before relying on this; the terms have changed several times in 2026.
+As of the support articles dated 30 October 2026, the Agent SDK and `claude -p` signed in with a plan draw from that plan's limits, and the monthly credits work with an API key from the linked Console organization. Runs of the Claude Code GitHub Action count as Claude Code usage and are not covered by the credits. Recheck before relying on this; the terms have changed several times in 2026.
 
 Routing:
 
-- **By repo owner:** Cynkra repos use the Team seat and Cynkra's credits; the operator's own repos use Ultra.
+- **By repo owner:** each run uses the account mapped to its repo's owner.
 - **By stage:** triage, approach audits and review run on API credits (a capped budget that stops rather than charges); implementation runs on the subscription.
-- **Quota-aware:** the controller tracks each plan's 5-hour and weekly windows from the usage the runs report, keeps a reserve for the operator's interactive work, and schedules implementation mostly outside working hours.
-- **Fallback:** a per-step model setting, so steps can move to cheaper providers (Gemini Flash, Kimi or GLM, Infomaniak's hosted models) if a budget runs short.
-
-Agreement needed with Cynkra on how much of the shared credit pool conveyor may use.
+- **Quota-aware:** the controller tracks each plan's windows from the usage the egress proxy meters, keeps a reserve for the operator's interactive work, and schedules implementation mostly outside working hours.
+- **Pooled credits:** a configured share per account, so that conveyor doesn't exhaust a balance that colleagues use too.
+- **Fallback:** a per-step model setting, so steps can move to cheaper providers (Gemini Flash, Kimi, GLM, or other hosted open models) if a budget runs short.
 
 ## State in GitHub
 
 ### Project fields
 
-An organization-wide Project (one per owner: the operator's account and Cynkra) holds every issue conveyor tracks.
+A Project per owner (a user-level Project for a personal account, an organization-level one for an organization) holds every issue conveyor tracks for that owner.
 
 | Field | Type | Values |
 |---|---|---|
@@ -275,7 +332,7 @@ Labels are used where GitHub records who applied them, which is what the trust c
 Each run leaves one comment: a short summary for people, and a hidden block for the controller and later analysis:
 
 ```html
-<!-- conveyor: {"stage":"implementing","run":"…","account":"ultra","model":"…","tokens":{"in":…,"out":…},"cost":…,"outcome":"escalate","reason":"size"} -->
+<!-- conveyor: {"stage":"implementing","run":"…","account":"personal","model":"…","tokens":{"in":…,"out":…},"cost":…,"outcome":"escalate","reason":"size"} -->
 ```
 
 ### Dependencies
@@ -300,8 +357,8 @@ Vector search over code is left out: it tends to lose to grep plus a good map.
 
 Each step is usable on its own.
 
-1. **Foundation:** the GitHub App, the Projects and their fields, the labels, branch protection. A controller that only reconciles and shows stages.
-2. **Merge chains:** blocked-by tracking and merging approved chains in order, including updating downstream PRs. This removes the most manual work today, and works with PRs from interactive sessions too.
+1. **Foundation:** the GitHub App, the Projects and their fields, the labels, branch protection. A controller that only reconciles and shows stages. One sandbox provider and the egress proxy, proven with a run that does nothing but report its environment.
+2. **Merge chains:** blocked-by tracking and merging approved chains in order. Updating downstream PRs (rebasing, `Remotes:` entries, resolving conflicts) happens in a run, since it needs a checkout and sometimes an agent. This removes the most manual work today, and works with PRs from interactive sessions too.
 3. **Triage in shadow mode:** annotations only, compared with the operator's own calls.
 4. **Triage acting**, plus the approach stage with its audit.
 5. **Autonomous implementation** for low-risk issues.
@@ -318,9 +375,10 @@ Each step is usable on its own.
 
 ## Open questions
 
-- Coder workspaces or k8s Jobs for runs: does Coder's API support starting, tracking and attaching to headless runs well enough?
-- Do GitHub's blocked-by links work across repos, and across owners (the operator's repos and Cynkra's)?
-- How much of Cynkra's shared credit pool may conveyor use, and should it have its own Console organization?
+- Start-up time and billing granularity of VMs on the target IaaS: per-hour billing makes many short triage runs relatively expensive, which would favour batching triage or running it on a long-lived VM, since triage only reads and comments.
+- Do the CLI and Agent SDK work behind a proxy that injects credentials, for both subscription and API-key authentication?
+- Do GitHub's blocked-by links work across repos, and across owners?
+- How large a share of pooled team credits conveyor may use, and whether it should have a Console organization of its own.
 - How headless variants of the skills are switched on: a profile key, an environment variable, or separate skills.
 - Whether the merge-chain step reuses the `merge` skill as is, or needs a headless variant.
-- When to move from the homelab to Infomaniak, and which parts first.
+- Language for the controller and the runner. TypeScript fits both: the Agent SDK, Octokit and the skills' renderer are already in Node.
