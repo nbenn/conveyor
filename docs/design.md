@@ -97,7 +97,7 @@ GitHub (issues, PRs, Project, labels)
 
 ### Controller
 
-One long-running process, a single replica. It is level-triggered: it repeatedly reads the state of every tracked item from GitHub, computes the next action from that state alone, and performs it. Webhooks, where the controller is reachable from the internet, only shorten the wait until the next pass; a periodic full pass catches anything missed. Because every action follows from GitHub state, a restart loses nothing.
+One long-running process, a single replica. It is level-triggered: it repeatedly reads the state of every tracked item from GitHub, computes the next action from that state alone, and performs it. Webhooks, if added, only shorten the wait until the next pass (see [Network access](#network-access)); a periodic full pass catches anything missed. Because every action follows from GitHub state, a restart loses nothing.
 
 It is a controller of its own and not GitHub Actions on self-hosted runners for two reasons. It can schedule around quota windows, which Actions cannot. And contributors' code never runs on a runner they can trigger.
 
@@ -130,7 +130,7 @@ A run is one stage of one issue: a triage, an approach, an implementation, a rev
 - **Caches** for package libraries and git objects, mounted read-only and shared between runs. Installing dependencies from scratch is the slowest part of a run otherwise.
 - **The run's inputs:** the repo(s) checked out on the right branch, the triage context, the approach note, and a GitHub token scoped to the stage.
 - **A runner** inside the sandbox: a small program that runs the stage's headless skill through the Agent SDK and returns a structured result.
-- **Lifetime:** minutes for triage and review, up to a few hours for implementation. A handover keeps the sandbox, its disk and the session transcript until the operator has taken over or a time limit passes; the operator attaches to it and continues with `claude --resume`.
+- **Lifetime:** minutes for triage and review, up to a few hours for implementation. Heavy checks run in CI, not here (see [CI as the verifier](#ci-as-the-verifier)), so a sandbox of moderate size is enough. A handover keeps the sandbox, its disk and the session transcript; after a period without activity the VM is stopped, which keeps its state at the cost of its disk only, until the operator takes over or a time limit passes. The operator then attaches to it and continues with `claude --resume`.
 
 Runs are long and few: dozens a day, each lasting minutes to hours. A start-up time of tens of seconds doesn't matter, so the choice of sandbox can favour simplicity and isolation over start-up speed.
 
@@ -168,6 +168,27 @@ Every sandbox reaches the outside only through a proxy that:
 - allows GitHub, the model providers and package mirrors, and nothing else;
 - **injects the model credentials**, so that a sandbox never holds a long-lived token it could leak to an issue author's prompt injection. The subscription token is valid for a year; it must not sit inside a sandbox. (Verify that the CLI and Agent SDK work with a placeholder credential replaced by the proxy.)
 - meters model usage per run, which feeds the budgets and the Cost field.
+
+### Network access
+
+Nothing of conveyor's needs to be reachable from the internet.
+
+**GitHub to conveyor: polling.** The controller polls; it does not depend on webhooks. Runs last minutes to hours, so a pass every 30 to 60 seconds adds no delay that matters. Each pass asks only for what changed since the last one (Project items, issues and PRs updated since then, checks on open conveyor PRs), which comes to a few hundred requests an hour, well inside a GitHub App installation's limit of at least 5,000. REST requests with an ETag that return `304 Not Modified` don't count against it.
+
+**Webhooks, if ever wanted, are wake-up hints only.** A webhook tells the controller to look at one item now; the controller ignores the payload and reads the item from the API. A forged or replayed webhook can therefore cause no more than an extra pass. The receiver checks the signature (`X-Hub-Signature-256`), wakes the controller and returns. It can be exposed in any of these ways, without opening ports or giving the controller a public address:
+
+- a tunnel that publishes one HTTPS endpoint, such as Tailscale Funnel or Cloudflare Tunnel;
+- a relay on a public serverless platform or a small public VM that queues events, which the controller fetches over an outbound connection.
+
+Development tools such as `gh webhook forward` or smee.io are not meant for this.
+
+**Operator to conveyor: a private overlay network** such as Tailscale or WireGuard. Through it the operator reaches:
+
+- handover sandboxes, over SSH through a subnet router or bastion on the overlay, so no bastion is public;
+- the controller's status view and metrics;
+- the infrastructure of several sites at once, for example while moving from one host to another.
+
+**Sandboxes are never on the overlay.** They run untrusted code, so their only route is to the egress proxy. The overlay's access rules allow SSH from the operator's devices to handover sandboxes, and nothing from sandboxes to anywhere.
 
 ### Headless skill variants
 
@@ -223,6 +244,20 @@ Limits, each of which ends the run with an escalation:
 
 Stacked features use GitHub's native stacks through `gh stack`, as the `pr` skill describes.
 
+The run ends when the PR is pushed. It runs the fast checks it needs while working (the tests it touches, the linter), but leaves full checks to CI; it doesn't wait for CI inside its sandbox.
+
+### CI as the verifier
+
+Heavy verification runs on GitHub-hosted Actions runners, not in conveyor's sandboxes: full package checks across platforms, and revdep checks against the PR's branch. conveyor's sandboxes do the work that needs an agent; GitHub's runners do the work that needs compute. This keeps the sandboxes small and short-lived.
+
+The controller reads check results like any other GitHub state:
+
+- **Green:** the PR moves on to review, or to merging.
+- **Red:** the controller starts a **fix run**: a sandbox with the PR's branch and the failing jobs' logs (`gh run view --log-failed`), whose task is to make that failure pass. It pushes, and CI runs again.
+- **Limits:** a cap on fix runs per PR. A failure that persists, or one the fix run judges to be outside the PR (a flaky test, a broken upstream, a runner problem), escalates instead.
+
+Workflows that run on PR branches get no secrets beyond the default token. Agent-written code runs in them, and it was shaped by issue text from outside.
+
 ### Review
 
 An independent pass with fresh context: it sees the issue, the approach note and the diff, not the implementing run's reasoning. It runs the `review` skill in take-over mode, headless:
@@ -240,7 +275,7 @@ The operator approves PRs with an ordinary GitHub review. Branch protection on t
 **Atomic cross-repo changes** merge in dependency order. Downstream work starts only after its upstream PR has merged, building against upstream's default branch; revdeps run against the per-PR branch as the skills already do. When a PR merges, the controller:
 
 1. updates the downstream issues' blockers, which moves them into the queue;
-2. for downstream PRs that already exist, updates their branches and `Remotes:` entries, and reruns checks and revdeps;
+2. for downstream PRs that already exist, updates their branches and `Remotes:` entries in a run, which triggers CI, including revdeps, again;
 3. merges the next PR in the chain once it is approved and green;
 4. stops the chain and escalates if a step fails, naming the step.
 
@@ -375,7 +410,7 @@ Each step is usable on its own.
 
 ## Open questions
 
-- Start-up time and billing granularity of VMs on the target IaaS: per-hour billing makes many short triage runs relatively expensive, which would favour batching triage or running it on a long-lived VM, since triage only reads and comments.
+- Concurrency limits of GitHub-hosted runners for the owners' plans, and whether long revdep checks need to be split into several jobs.
 - Do the CLI and Agent SDK work behind a proxy that injects credentials, for both subscription and API-key authentication?
 - Do GitHub's blocked-by links work across repos, and across owners?
 - How large a share of pooled team credits conveyor may use, and whether it should have a Console organization of its own.
