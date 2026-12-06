@@ -72,7 +72,7 @@ new ──► triage ──► rejected / duplicate                             
 
 - **triage:** annotate the issue, decide its verdict, mode, risk and shape, and write the context the implementing run will start from.
 - **needs-discussion:** concerns posted on the issue; the agent may answer comments from members. Leaves only when a member applies `ready`.
-- **approach:** a short note on how the issue will be solved, audited against the habit catalogue.
+- **approach:** a short note on how the issue will be solved, audited against the habit catalogue. Trivial issues skip it (the fast lane).
 - **implementing:** a run in its own workspace, through to a draft PR.
 - **in-review:** an independent review pass; fixes what has a clear fix, escalates the rest.
 - **merge-ready:** waiting for an approving review by a member.
@@ -152,7 +152,7 @@ A run is one stage of one issue: a triage, an approach, an implementation, a rev
 - **An image with the toolchain:** git, `gh`, Node, pi with its providers (Claude through the Agent SDK), the skills, and the languages the repos need (R with its system libraries, for example). One base image, with per-project layers where needed.
 - **Caches** for package libraries and git objects, mounted read-only and shared between runs. Installing dependencies from scratch is the slowest part of a run otherwise.
 - **The run's inputs:** the repo(s) checked out on the right branch, the triage context, the approach note, and a GitHub token scoped to the stage.
-- **A runner** inside the sandbox: a small program that drives pi (through its RPC mode or TypeScript SDK) to run the stage's headless skill, and returns a structured result.
+- **A runner** inside the sandbox: a small program that drives pi (through its RPC mode or TypeScript SDK) to run the stage's headless skill, and returns a structured result. It judges success by that result, validated against the stage's schema, never by pi's exit code: pi exits successfully even when the model provider rejected the request.
 - **Lifetime:** minutes for triage and review, up to a few hours for implementation. Heavy checks run in CI, not here (see [CI as the verifier](#ci-as-the-verifier)), so a sandbox of moderate size is enough. A run that needs input parks instead of ending (see [Parking](#parking)).
 
 #### Harness
@@ -212,7 +212,7 @@ Rules:
 - **Only sessions that worked from trusted input can be taken.** The workspace holds the operator's credentials. Sessions that read an outsider's text stay in their VM.
 - **Model use while a session is taken counts as the operator's interactive use,** on the operator's own login.
 
-conveyor owns this adapter rather than waiting on the community one: `pi-acp` is a single-maintainer MVP that keeps its own mapping of sessions, and releases about every two months. The adapter is a fork of it (MIT), with generic fixes sent upstream. It works with any ACP client, not only Zed. Until it exists, a Zed terminal thread running `pi --session <id>` in the worktree is the stopgap.
+conveyor owns this adapter rather than waiting on the community one: `pi-acp` is a single-maintainer MVP that keeps its own mapping of sessions, and releases about every two months. The adapter is a fork of it (MIT), with generic fixes sent upstream. Zed is the primary client. JetBrains Air is the second: it is built on ACP and lists pi as an agent. The adapter uses only ACP, nothing specific to either editor. Until it exists, a Zed terminal thread running `pi --session <id>` in the worktree is the stopgap.
 
 ### Sandbox providers
 
@@ -298,7 +298,7 @@ It decides:
 - **Verdict:** `ready`, `needs-discussion`, `duplicate`, `not-worth-doing`. A not-worth-doing verdict on an issue from a member goes to discussion rather than closing.
 - **Completeness:** is the expected behaviour stated, can it be tested, are the acceptance criteria clear? Triage writes acceptance criteria into the issue when it can.
 - **The bar for the component:** does this belong in this package at all? A request that may not belong goes to discussion with the reason.
-- **Mode, risk and shape** (Project fields). Risk is high for changes to the public API, new dependencies, release work, and anything spanning several packages. Shape is `atomic` (one repo, possibly part of a cross-repo set) or `stacked` (part of a multi-PR feature merged as one unit).
+- **Mode, risk and shape** (Project fields). Risk is `trivial`, `low` or `high`. It is high for changes to the public API, new dependencies, release work, and anything spanning several packages. It is trivial for changes such as typos, documentation, or a one-line fix with no change to exports or dependencies: these take the [fast lane](#approach). Shape is `atomic` (one repo, possibly part of a cross-repo set) or `stacked` (part of a multi-PR feature merged as one unit).
 - **Sibling issues:** for a set of per-repo issues that together make one change, triage checks the whole set: links present, the interface between them stated the same way on each side, and a pointer to the design doc they come from. If one sibling isn't ready, the whole set goes to discussion.
 - **Starting context:** the files and functions involved, related issues, the design doc, open questions. The implementing run starts from this instead of reading the codebase from scratch.
 
@@ -308,12 +308,21 @@ Agent-filed issues (nbenn/skills#7) go through triage like any other. Triage is 
 
 ### Approach
 
-A note of at most half a page, posted as an issue comment:
+A short note in a fixed format, posted as an issue comment. It stays a comment, not a spec file committed to the repo; what lasts goes into the docs when the work is done. The format takes the parts of the spec-driven frameworks that fit (see [Prior art](prior-art.md)):
 
+- **Behaviour:** current, expected, and what must stay unchanged (from Kiro's bugfix specs).
 - **Cause** and **where the fix goes**, as separate items, and why there rather than at the caller, in the callee, or upstream.
-- **Belongs upstream?** If the fix belongs in another repo, the run files the issue there with `report`, links it as a blocker, and stops.
+- **Belongs upstream?** If the fix belongs in another repo, the run files the issue there with `report`, links it as a blocker, and stops. No framework has this; it is conveyor's own.
 - **The forks:** the two or three places where the design could go either way, with the choice made and why.
-- **Expectation:** files expected to change, estimated size, exports or signatures that change, new dependencies. These go into Project fields too, so the diff can be compared against them later.
+- **Interfaces:** exact signatures that are added or change (from Superpowers' plan header).
+- **Review focus:** the edge cases and risks the tests must pin down. The review answers each one.
+- **Expectation,** as a hidden block that the controller reads: files expected to change, estimated size, exports that change, new dependencies.
+
+```html
+<!-- conveyor-approach: {"files":["R/join.R","tests/testthat/test-join.R"],"size":120,"exports":[],"deps":[]} -->
+```
+
+**Fast lane.** Issues that triage rates `trivial` skip the approach run. Triage writes the expectation block itself, usually one or two files, so the controller's scope check still applies. Every mature spec framework has added such a lane: a note per typo costs more review than it saves.
 
 The note is then audited with `/audit` in an approach mode: the subset of habits that can be judged before code exists, such as misplaced responsibility, workarounds at the call site, pass-through wrappers, and duplicated logic. Findings go into the note.
 
@@ -323,11 +332,11 @@ Approval: automatic for low-risk issues with a clean audit; otherwise the operat
 
 A run in its own workspace, using the existing skills (`work`, `commit`, `check`, `pr`), working from the issue, the triage context and the approved approach.
 
-Limits, each of which ends the run with an escalation:
+Limits, each of which ends the run with an escalation. The controller enforces them from outside the run, from the pushed branch and the metered usage, rather than trusting the agent to stop itself: in studies of gated workflows, agents that police their own gates let changes through.
 
 - **Size:** the diff grows well past the estimate. The run stops and proposes a split, rather than carrying on.
 - **Attempts and spend:** a cap per issue on iterations and tokens.
-- **Scope:** the run needs to touch files or interfaces the approach didn't mention.
+- **Scope:** the run needs to touch files or interfaces the approach didn't mention. The controller compares each push against the approach's expectation block.
 
 Stacked features use GitHub's native stacks through `gh stack`, as the `pr` skill describes.
 
@@ -349,9 +358,16 @@ Workflows that run on PR branches get no secrets beyond the default token. Agent
 
 An independent pass with fresh context: it sees the issue, the approach note and the diff, not the implementing run's reasoning. It runs the `review` skill in take-over mode, headless:
 
+Before the review starts, the **controller** compares the diff with the approach's expectation block: size, files outside the predicted set, changed exports in `NAMESPACE`, new dependencies in DESCRIPTION. These are mechanical checks, so they don't depend on a model noticing. A small mismatch goes to the reviewer as a finding to explain; a large one escalates.
+
+The reviewer then covers what needs judgment:
+
 - the existing checks: tests, the habit audit on the change, the review's own list;
-- **diff against the approach:** size, files outside the predicted set, changed exports in `NAMESPACE`, changed signatures, new dependencies in DESCRIPTION;
+- **signatures and behaviour** against the approach's interfaces and its unchanged behaviour;
+- **each review-focus item,** answered one by one;
 - **"how would you have done it?":** the reviewer states its own approach and where the PR's differs.
+
+Its output is JSON in a fixed schema, which the controller validates: a verdict, findings with severity, location, problem and whether it was fixed or escalated, and one answer per review-focus item. The findings format follows roborev's. Output that doesn't validate counts as a failed run.
 
 It fixes what has a clear fix on the PR's branch, and escalates the rest. For PRs from outsiders it only comments, because the diff is untrusted input.
 
@@ -443,7 +459,7 @@ A Project per owner (a user-level Project for a personal account, an organizatio
 |---|---|---|
 | Stage | single select | the stages above |
 | Mode | single select | autonomous, handover, discuss |
-| Risk | single select | low, high |
+| Risk | single select | trivial, low, high |
 | Shape | single select | atomic, stacked |
 | Estimate | number | expected lines changed |
 | Attempts | number | runs so far |
@@ -498,6 +514,8 @@ Each step is usable on its own.
 
 ## Measures
 
+The data comes from the archived session files. Each run writes a small manifest beside its session file (run, issue, stage, PR, account, model), and AgentsView, which reads pi sessions and prices them, browses and costs the archive; joining the two gives cost per stage and per merged PR. ccusage serves as a cross-check.
+
 - Share of conveyor PRs merged without changes, by risk tier. This decides when to widen autonomy.
 - How often the operator overrides triage's verdict or mode.
 - Escalations per stage, and how many the operator found worth their time.
@@ -513,7 +531,8 @@ Each step is usable on its own.
 - Do GitHub's blocked-by links work across repos, and across owners?
 - How efficiently does pi's route through the Agent SDK use the plan's limits: how much of the prompt cache survives, and what fixed overhead does each call add?
 - Which parts of the skills depend on Claude Code plugin features, and need pi extensions?
-- Does Zed list and resume sessions from a custom ACP adapter in a remote project, with the agent running on the workspace? And how far does ACP v2, still in preview, change the adapter?
+- Does Zed's thread import work in a remote project, with the ACP agent running on the workspace over SSH? A day's test with the unmodified `pi-acp` settles this before the fork. And how far does ACP v2, still in preview, change the adapter?
+- Does AgentsView parse pi sessions whose Claude calls went through the Agent SDK?
 - How large a share of pooled team credits conveyor may use, and whether it should have a Console organization of its own.
 - How headless variants of the skills are switched on: a profile key, an environment variable, or separate skills.
 - Whether the merge-chain step reuses the `merge` skill as is, or needs a headless variant.
