@@ -25,7 +25,8 @@ It builds on the Claude Code plugins in [nbenn/skills](https://github.com/nbenn/
 3. **Trust comes from who wrote something, never from what it says.** The repos are public; issue and comment text is untrusted input.
 4. **GitHub holds the state.** Stages, approvals, dependencies, run history and costs live in GitHub Projects, labels and comments. The controller keeps nothing that it can't rebuild.
 5. **Budgets are explicit.** Every run is paid for by a known account, and runs stop rather than overspend.
-6. **Autonomy widens on evidence.** Triage starts in shadow mode; risk thresholds move only as the rate of PRs merged without changes goes up.
+6. **Agents propose, the core decides.** Judgment goes to agents whose output is a structured result or one action from a fixed set; anything with power (merging, credentials, budgets, stage changes) is done by deterministic code that validates that output first.
+7. **Autonomy widens on evidence.** Triage starts in shadow mode; risk thresholds move only as the rate of PRs merged without changes goes up.
 
 ## Work modes
 
@@ -119,6 +120,26 @@ What it needs:
 - a GitHub App (app ID and private key) installed on each owner;
 - a secret store for the App key, the model credentials and the proxy's configuration;
 - no database: state is in GitHub, and live quota state is rebuilt from run results.
+
+#### Agents propose, the core decides
+
+The controller works like an agent harness: an event loop that turns GitHub input into narrow tasks for subagents, with GitHub state as its memory. But its core is not an LLM loop. The core holds the most power in the system (the GitHub App key, the sandbox provider's credentials, merging, the budgets), and it reads all the untrusted text on GitHub. An agent in that position is the classic target for prompt injection: a comment that talks it into merging something, or into minting a broader token. Its decisions (who applied a label, whether the blockers are closed, the merge order, whether a budget is spent) also have to be exact, testable and cheap to make on every pass.
+
+So the controller has three parts:
+
+1. **A deterministic core:** the lifecycle, trust checks, budgets, credentials, merging and the sandbox lifecycle. Plain code, tested without a model.
+2. **Agents at the edges:** the triage, approach, implementation, fix and review runs, each in its own sandbox with a fresh context and a structured result.
+3. **A dispatcher agent** for events the core can't map by rule: mostly comments by members, such as "put this in pkgA instead" on an approach note, a reply in a discussion, or "please split this" on a PR. It runs read-only, with no credentials beyond reading, and returns exactly one action from a fixed set:
+   - move the item to a given stage;
+   - change its mode;
+   - restart the current stage with notes;
+   - file an issue in a given repo;
+   - escalate to the operator;
+   - do nothing.
+
+   The core validates the action against the trust rules and the lifecycle before it carries it out: the comment's author must be trusted, the transition must be allowed from the current stage, and the action must not need a gate the author can't pass. An injected instruction can at most yield a valid action that a trusted member was entitled to ask for anyway.
+
+The core is structured as a small kernel with plug-ins for the stages, sandbox providers and model routing, so that a new stage or provider doesn't touch the reconcile loop.
 
 ### Runs
 
@@ -315,6 +336,7 @@ The repos are public. Anyone can open issues and comment; most activity is the o
 - **Authors:** GitHub's `author_association` sorts authors into OWNER, MEMBER, COLLABORATOR (trusted) and CONTRIBUTOR, NONE (untrusted). Colleagues' agents post under colleagues' accounts and count as trusted.
 - **Starting work:** triage runs on every issue. Anything after triage starts only on an issue by a trusted author, or after a trusted member applies `ready`. The controller checks who applied a label in the issue timeline.
 - **Untrusted text:** the implementing run works from the triage annotation, the issue body and comments by trusted authors only, never from the raw thread.
+- **Interpreting comments:** the dispatcher agent reads comments but holds no write credentials; the core acts on its proposed action only after checking it (see [Agents propose, the core decides](#agents-propose-the-core-decides)).
 - **Outsiders' PRs:** fork workflows require approval for all outside contributors, not only first-time ones. Approving means running their code (tests, build scripts, `.Rprofile`), so the review pass reads it first and flags anything touching workflows, build or test setup, or the network. No workflow uses `pull_request_target` with a checkout of the PR head.
 - **Tokens:** a GitHub App, with short-lived installation tokens scoped per stage: triage can comment and label; implementation can push branches and open PRs; only the controller can merge, and only what branch protection allows.
 - **Isolation:** each run in a VM of its own (see [Sandbox providers](#sandbox-providers)), with all egress through the [egress proxy](#egress-proxy) and no route to anything else on the network it runs in.
