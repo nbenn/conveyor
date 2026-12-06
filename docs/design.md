@@ -4,6 +4,8 @@ conveyor runs the routine part of the issue-to-merge workflow without the operat
 
 It builds on the Claude Code plugins in [nbenn/skills](https://github.com/nbenn/skills). The skills already know how to work on a repo: the work env, commits, PRs, review, audit, CRAN checks, revdeps against a PR's branch. What conveyor adds is the layer around them: what starts a run, which account pays for it, where state lives, and when a human is needed.
 
+[Prior art](prior-art.md) surveys what others have built in this space and what conveyor takes from it. In short: no existing project covers the lifecycle end to end, so conveyor builds the controller, parking, merge chains and budget routing itself, and adopts or copies the rest.
+
 ## Goals
 
 - **No more starting work by hand.** An issue that is ready and unblocked gets picked up.
@@ -164,14 +166,22 @@ Feedback goes to the session that asked for it, not to a new one. Starting a fre
 1. **Park.** The run stops at its question. It pushes its branch, if it has one, and writes a run comment with the question and its session ID. The controller stops the VM rather than destroying it: a stopped VM keeps its disk, the checkout and the session transcript, and costs only its storage.
 2. **Answer on GitHub.** A trusted member replies on the issue or PR. The dispatcher maps the reply to "resume with this message", the core checks it like any other action, starts the VM again and resumes the same session with the reply as the next prompt (`claude -p --resume <id>`, or the Agent SDK's resume option). The run continues with its full context and parks again, or finishes.
 3. **Attach.** For a longer exchange the operator attaches instead: over SSH or the workspace manager, through the overlay, into a terminal session where the same conversation is already open (`claude --resume <id>`). When the operator detaches, the run parks again. A handover run is this case from the start.
-4. **Expire.** After a configurable time the VM is destroyed. The work survives as the pushed branch, and the session transcript is archived to object storage. A later resume restores the transcript into a fresh VM, at the same working directory path, and resumes from there.
+4. **Expire.** After a configurable time the VM is destroyed. The work survives as the pushed branch, and the session transcript is archived to object storage. A later resume restores the transcript into a fresh VM and resumes from it: Claude Code resumes from a session ID or from the path of a transcript file, and `CLAUDE_CONFIG_DIR` pins where transcripts live.
 
 Rules:
 
 - **Feedback resumes the session of the stage that asked.** The review stage never resumes the implementer's session, or the other way round: an independent reviewer must not share the implementer's context.
 - **Only trusted replies resume a session,** with the same checks as any other action that starts work.
-- **Attaching changes nothing about isolation.** Model credentials stay in the egress proxy, and the operator never signs in inside the VM with personal credentials.
+- **Attaching changes nothing about isolation.** The VM keeps its network limits and credentials, and the operator never signs in inside it with personal credentials.
 - **A parked run holds its claim on the issue,** so no second run starts on it while it waits.
+- **One live process per session.** Each session has exactly one transcript and at most one process resuming it; a second reply that arrives while the session is running is queued for its next turn. Different sessions resume in parallel without limit.
+
+What a transcript doesn't carry has to be supplied again on resume:
+
+- **Files:** parking always pushes the branch, work in progress included.
+- **Flags and configuration:** settings, MCP configuration, plugins and the permission mode are passed again by the runner, the same way each time.
+- **The CLI version:** the transcript format is internal, so a run pins its Claude Code version and resumes with the same one.
+- **Retention:** Claude Code deletes transcripts after 30 days by default; run VMs raise that limit, and a hook archives the transcript at the end of every turn rather than relying on a clean shutdown.
 
 The archived transcripts are also the raw material for the [measures](#measures): cost and behaviour per stage, per run and per merged PR.
 
@@ -200,13 +210,22 @@ Other providers fit behind the same interface, if their trade-offs ever pay off:
 | Firecracker through a sandbox service of its own | microVM | hosts with `/dev/kvm` | Many short runs; not this workload. |
 | A workspace manager such as Coder, with templates for any of the above | depends on template | the workspace manager | If its attach and IDE access make handover better than SSH. |
 
+Coder's own agent features don't change this. Coder Tasks, which ran an agent such as Claude Code inside a workspace and could pause and resume it, was removed in 2026. Its replacement, Coder Agents, runs its own agent loop in Coder's control plane and only executes tools in the workspace. It keeps chat state in Coder's database, takes follow-up messages through an API, and holds the model credentials itself, which fits parking and the egress rules well. But it uses API keys, not a subscription login, and runs its own harness rather than Claude Code and the skills; Claude Code can only join as an experimental subagent that brings its own credentials. It is worth a test for the stages that run on API credits (triage, approach, review), not as the default.
+
 ### Egress proxy
 
 Every sandbox reaches the outside only through a proxy that:
 
 - allows GitHub, the model providers and package mirrors, and nothing else;
-- **injects the model credentials**, so that a sandbox never holds a long-lived token it could leak to an issue author's prompt injection. The subscription token is valid for a year; it must not sit inside a sandbox. (Verify that the CLI and Agent SDK work with a placeholder credential replaced by the proxy.)
+- **injects the model credentials**, so that a sandbox never holds a long-lived token it could leak to an issue author's prompt injection. The sandbox sees only a placeholder that the proxy replaces;
 - meters model usage per run, which feeds the budgets and the Cost field.
+
+Injecting credentials is documented for API keys: Claude Code supports a custom endpoint (`ANTHROPIC_BASE_URL`) that adds authentication, and Anthropic's self-hosted Claude apps gateway or LiteLLM can hold the key and meter use. Injecting a **subscription** login is not documented, and whether it is allowed is unclear. So:
+
+- **Stages that read untrusted text on their own** (triage, approach, review, the dispatcher) run on API credits, with the key injected by the proxy.
+- **Implementation runs** on a subscription either use injection once it is tested and known to be allowed, or hold the subscription token inside the VM. In the second case the VM's other limits carry the weight: only trusted text as input, egress through the allowlist, no other credentials, and destroyed after the run.
+
+Allowlisting is a separate, plain forward proxy (httpjail, Squid or similar). **Every allowed domain is a possible leak channel:** in 2026 Claude Code leaked a key through download counts on an allowed package registry. Where a domain only needs reads, the proxy allows only `GET` and `HEAD`.
 
 ### Network access
 
@@ -318,6 +337,12 @@ The operator approves PRs with an ordinary GitHub review. Branch protection on t
 3. merges the next PR in the chain once it is approved and green;
 4. stops the chain and escalates if a step fails, naming the step.
 
+Merges across repos are never atomic: no tool on GitHub does this, and even Zuul, which gates cross-repo changes, warns that part of a chain can land without the rest. So a chain that stops midway is in an explicit **partially merged** state. The escalation names what has merged and what hasn't, and offers the two ways out: finish the rest (fix and continue), or revert what merged.
+
+Dependencies come from GitHub's blocked-by links. A `Depends-On: <PR URL>` line in a PR description, the syntax Zuul and Mergify use, is read as well.
+
+Revdep results are too volatile for pass/fail on their own, as `r-devel/recheck` itself warns, so the chain gates on new failures compared with a run against the default branch.
+
 The operator can approve a whole chain up front; the controller then merges it in order without further clicks.
 
 **Stacked features** are approved and merged as one unit: the review pass reviews the stack as a whole, and the controller merges it bottom-up with `gh stack sync` between layers.
@@ -353,12 +378,14 @@ The repos are public. Anyone can open issues and comment; most activity is the o
 
 - **Authors:** GitHub's `author_association` sorts authors into OWNER, MEMBER, COLLABORATOR (trusted) and CONTRIBUTOR, NONE (untrusted). Colleagues' agents post under colleagues' accounts and count as trusted.
 - **Starting work:** triage runs on every issue. Anything after triage starts only on an issue by a trusted author, or after a trusted member applies `ready`. The controller checks who applied a label in the issue timeline.
-- **Untrusted text:** the implementing run works from the triage annotation, the issue body and comments by trusted authors only, never from the raw thread.
+- **Untrusted text:** the implementing run works from the triage annotation, the issue body and comments by trusted authors only, never from the raw thread. For an issue by an outsider that a member marked `ready`, it works from the approved approach note, not the issue body. Text handed to any agent has hidden content removed first: HTML comments, invisible and bidirectional Unicode characters.
+- **Writes:** agents that read untrusted text (triage, review of outsiders' PRs, the dispatcher) return structured output and hold no write token; the core validates it and does the writing, as GitHub's agentic workflows do with their "safe outputs".
+- **Branches:** agents push only to branches conveyor created for them, never to a default branch or to someone else's branch. Commits name the run they came from.
 - **Interpreting comments:** the dispatcher agent reads comments but holds no write credentials; the core acts on its proposed action only after checking it (see [Agents propose, the core decides](#agents-propose-the-core-decides)).
 - **Outsiders' PRs:** fork workflows require approval for all outside contributors, not only first-time ones. Approving means running their code (tests, build scripts, `.Rprofile`), so the review pass reads it first and flags anything touching workflows, build or test setup, or the network. No workflow uses `pull_request_target` with a checkout of the PR head.
 - **Tokens:** a GitHub App, with short-lived installation tokens scoped per stage: triage can comment and label; implementation can push branches and open PRs; only the controller can merge, and only what branch protection allows.
 - **Isolation:** each run in a VM of its own (see [Sandbox providers](#sandbox-providers)), with all egress through the [egress proxy](#egress-proxy) and no route to anything else on the network it runs in.
-- **Credentials:** sandboxes hold only short-lived, scoped GitHub tokens. Model credentials stay in the egress proxy.
+- **Credentials:** sandboxes hold short-lived, scoped GitHub tokens and no other secrets. Model credentials stay in the egress proxy, with one possible exception: an implementation run on a subscription, if injecting the subscription login proves impossible (see [Egress proxy](#egress-proxy)).
 
 ## Budgets and models
 
@@ -451,9 +478,11 @@ Each step is usable on its own.
 ## Open questions
 
 - Concurrency limits of GitHub-hosted runners for the owners' plans, and whether long revdep checks need to be split into several jobs.
-- Do the CLI and Agent SDK work behind a proxy that injects credentials, for both subscription and API-key authentication?
+- Can a proxy inject a subscription login, technically and under Anthropic's terms? API-key injection is documented.
+- Can the GitHub App merge PRs that change files in `.github/workflows`? Zuul's GitHub driver cannot.
+- Does Coder Agents work for the API-credit stages, with the skills, as a replacement for conveyor's own VM lifecycle there?
 - Do GitHub's blocked-by links work across repos, and across owners?
-- Does `claude --resume` work on a transcript restored into a fresh VM at the same path, including with the Agent SDK?
+- Does resuming from a restored transcript work with the Agent SDK as it does with the CLI?
 - How large a share of pooled team credits conveyor may use, and whether it should have a Console organization of its own.
 - How headless variants of the skills are switched on: a profile key, an environment variable, or separate skills.
 - Whether the merge-chain step reuses the `merge` skill as is, or needs a headless variant.
