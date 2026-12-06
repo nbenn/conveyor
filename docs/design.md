@@ -108,7 +108,7 @@ Its jobs:
 - **Decide the next action** per item: a pure function from item state to action (start a run, move a stage, merge, escalate, nothing). This function is where the lifecycle lives, and it can be tested without GitHub or a sandbox.
 - **Enforce trust rules** before any run that acts (see [Trust and security](#trust-and-security)).
 - **Schedule runs** from a priority queue: within each account's budget (see [Budgets](#budgets-and-models)), at most one run per issue, and a concurrency limit per repo and overall.
-- **Run the run lifecycle:** create a sandbox from a template, hand it its inputs and credentials, enforce a timeout, collect the result, write it back, destroy the sandbox (or keep it, for a handover).
+- **Run the run lifecycle:** create a sandbox from a template, hand it its inputs and credentials, enforce a timeout, collect the result, write it back, destroy the sandbox, or stop it when the run parks (see [Parking](#parking)).
 - **Mint credentials:** short-lived GitHub App installation tokens, scoped per run to the repos and permissions its stage needs.
 - **Claim work** by assigning the conveyor bot to the issue; **recover** after a crash by re-queueing items in `implementing` whose start time is too old and whose sandbox is gone.
 - **Run merge chains** (see [Merge chains](#merge-chains)).
@@ -151,15 +151,33 @@ A run is one stage of one issue: a triage, an approach, an implementation, a rev
 - **Caches** for package libraries and git objects, mounted read-only and shared between runs. Installing dependencies from scratch is the slowest part of a run otherwise.
 - **The run's inputs:** the repo(s) checked out on the right branch, the triage context, the approach note, and a GitHub token scoped to the stage.
 - **A runner** inside the sandbox: a small program that runs the stage's headless skill through the Agent SDK and returns a structured result.
-- **Lifetime:** minutes for triage and review, up to a few hours for implementation. Heavy checks run in CI, not here (see [CI as the verifier](#ci-as-the-verifier)), so a sandbox of moderate size is enough. A handover keeps the sandbox, its disk and the session transcript; after a period without activity the VM is stopped, which keeps its state at the cost of its disk only, until the operator takes over or a time limit passes. The operator then attaches to it and continues with `claude --resume`.
+- **Lifetime:** minutes for triage and review, up to a few hours for implementation. Heavy checks run in CI, not here (see [CI as the verifier](#ci-as-the-verifier)), so a sandbox of moderate size is enough. A run that needs input parks instead of ending (see [Parking](#parking)).
 
 Runs are long and few: dozens a day, each lasting minutes to hours. A start-up time of tens of seconds doesn't matter, so the choice of sandbox can favour simplicity and isolation over start-up speed.
 
 How many runs go at once is limited by the model budgets, not by compute: a subscription sustains a handful of concurrent implementation runs. Scaling therefore means creating VMs on demand up to that limit, which an IaaS API does without a cluster.
 
+### Parking
+
+Feedback goes to the session that asked for it, not to a new one. Starting a fresh session throws away everything the run had worked out; resuming keeps it. So a run of any stage (triage, approach, implementation, review) that needs input from a person **parks** instead of ending:
+
+1. **Park.** The run stops at its question. It pushes its branch, if it has one, and writes a run comment with the question and its session ID. The controller stops the VM rather than destroying it: a stopped VM keeps its disk, the checkout and the session transcript, and costs only its storage.
+2. **Answer on GitHub.** A trusted member replies on the issue or PR. The dispatcher maps the reply to "resume with this message", the core checks it like any other action, starts the VM again and resumes the same session with the reply as the next prompt (`claude -p --resume <id>`, or the Agent SDK's resume option). The run continues with its full context and parks again, or finishes.
+3. **Attach.** For a longer exchange the operator attaches instead: over SSH or the workspace manager, through the overlay, into a terminal session where the same conversation is already open (`claude --resume <id>`). When the operator detaches, the run parks again. A handover run is this case from the start.
+4. **Expire.** After a configurable time the VM is destroyed. The work survives as the pushed branch, and the session transcript is archived to object storage. A later resume restores the transcript into a fresh VM, at the same working directory path, and resumes from there.
+
+Rules:
+
+- **Feedback resumes the session of the stage that asked.** The review stage never resumes the implementer's session, or the other way round: an independent reviewer must not share the implementer's context.
+- **Only trusted replies resume a session,** with the same checks as any other action that starts work.
+- **Attaching changes nothing about isolation.** Model credentials stay in the egress proxy, and the operator never signs in inside the VM with personal credentials.
+- **A parked run holds its claim on the issue,** so no second run starts on it while it waits.
+
+The archived transcripts are also the raw material for the [measures](#measures): cost and behaviour per stage, per run and per merged PR.
+
 ### Sandbox providers
 
-The controller talks to sandboxes through one small interface: create from a template with inputs and credentials, attach, read the result, destroy.
+The controller talks to sandboxes through one small interface: create from a template with inputs and credentials, stop and start (for parking), attach, read the result, destroy.
 
 **The default is an ephemeral VM per run, created through an IaaS API** (OpenStack, Proxmox, or a cloud provider's API):
 
@@ -389,7 +407,7 @@ Labels are used where GitHub records who applied them, which is what the trust c
 Each run leaves one comment: a short summary for people, and a hidden block for the controller and later analysis:
 
 ```html
-<!-- conveyor: {"stage":"implementing","run":"…","account":"personal","model":"…","tokens":{"in":…,"out":…},"cost":…,"outcome":"escalate","reason":"size"} -->
+<!-- conveyor: {"stage":"implementing","run":"…","account":"personal","model":"…","tokens":{"in":…,"out":…},"cost":…,"outcome":"parked","reason":"size","session":"…"} -->
 ```
 
 ### Dependencies
@@ -420,7 +438,7 @@ Each step is usable on its own.
 4. **Triage acting**, plus the approach stage with its audit.
 5. **Autonomous implementation** for low-risk issues.
 6. **Review pass** on every PR, including ones from interactive sessions.
-7. **Handover mode:** resumable workspaces and handover notes.
+7. **Parking and handover:** parked runs resumed by replies on GitHub or by attaching, and handover notes. Answering by reply can come earlier, as soon as runs exist that ask questions.
 
 ## Measures
 
@@ -435,6 +453,7 @@ Each step is usable on its own.
 - Concurrency limits of GitHub-hosted runners for the owners' plans, and whether long revdep checks need to be split into several jobs.
 - Do the CLI and Agent SDK work behind a proxy that injects credentials, for both subscription and API-key authentication?
 - Do GitHub's blocked-by links work across repos, and across owners?
+- Does `claude --resume` work on a transcript restored into a fresh VM at the same path, including with the Agent SDK?
 - How large a share of pooled team credits conveyor may use, and whether it should have a Console organization of its own.
 - How headless variants of the skills are switched on: a profile key, an environment variable, or separate skills.
 - Whether the merge-chain step reuses the `merge` skill as is, or needs a headless variant.
