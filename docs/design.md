@@ -2,7 +2,7 @@
 
 conveyor runs the routine part of the issue-to-merge workflow without the operator. It starts work when an issue is ready, keeps blocked work out of the way until its blockers land, merges approved chains of PRs in order, and asks the operator only at a few fixed gates.
 
-It builds on the Claude Code plugins in [nbenn/skills](https://github.com/nbenn/skills). The skills already know how to work on a repo: the work env, commits, PRs, review, audit, CRAN checks, revdeps against a PR's branch. What conveyor adds is the layer around them: what starts a run, which account pays for it, where state lives, and when a human is needed.
+It builds on the skills in [nbenn/skills](https://github.com/nbenn/skills), run in the [pi](https://github.com/earendil-works/pi) coding agent (see [Harness](#harness)). The skills already know how to work on a repo: the work env, commits, PRs, review, audit, CRAN checks, revdeps against a PR's branch. What conveyor adds is the layer around them: what starts a run, which account pays for it, where state lives, and when a human is needed.
 
 [Prior art](prior-art.md) surveys what others have built in this space and what conveyor takes from it. In short: no existing project covers the lifecycle end to end, so conveyor builds the controller, parking, merge chains and budget routing itself, and adopts or copies the rest.
 
@@ -40,7 +40,7 @@ Triage assigns one of three modes to each issue that will be worked on. The oper
 | **handover** | Issues that will need several rounds of interaction | When the run stops at a draft PR with a handover note, to continue interactively |
 | **discuss** | Ambiguous issues, or ones that may not pass the bar for their component | On the issue thread, before anything is implemented |
 
-A handover run must be resumable: the operator attaches to the run's workspace and continues the same session (`claude --resume`), or picks up the branch with `/work continue`.
+A handover run must be resumable: the operator opens the same session in the editor and continues it (see [Handover in the editor](#handover-in-the-editor)), or picks up the branch with `/work continue`.
 
 ## Lifecycle
 
@@ -88,7 +88,7 @@ GitHub (issues, PRs, Project, labels)
    ┌────────────────────┐  create/attach/destroy  ┌──────────────────────────┐
    │ controller         ├────────────────────────►│ sandbox provider         │
    │ - reconcile        │                         │ one isolated VM per run  │
-   │ - schedule (quota) │◄────────────────────────┤ runner + claude + skills │
+   │ - schedule (quota) │◄────────────────────────┤ runner + pi + skills     │
    │ - merge chains     │     structured result   └────────────┬─────────────┘
    │ - mint tokens      │                                      │ all egress
    └────────────────────┘                         ┌────────────▼─────────────┐
@@ -149,11 +149,21 @@ A run is one stage of one issue: a triage, an approach, an implementation, a rev
 
 - **Isolation at the level of a VM.** Runs execute code from the repos, including contributions, and act on untrusted text. A container sharing the host kernel isn't enough.
 - **Docker inside the sandbox.** Some workloads build or run containers. In a VM that is ordinary Docker; in a container it would need privileged Docker-in-Docker, which defeats the isolation.
-- **An image with the toolchain:** git, `gh`, Node and the Claude Code CLI or Agent SDK, the skills, and the languages the repos need (R with its system libraries, for example). One base image, with per-project layers where needed.
+- **An image with the toolchain:** git, `gh`, Node, pi with its providers (Claude through the Agent SDK), the skills, and the languages the repos need (R with its system libraries, for example). One base image, with per-project layers where needed.
 - **Caches** for package libraries and git objects, mounted read-only and shared between runs. Installing dependencies from scratch is the slowest part of a run otherwise.
 - **The run's inputs:** the repo(s) checked out on the right branch, the triage context, the approach note, and a GitHub token scoped to the stage.
-- **A runner** inside the sandbox: a small program that runs the stage's headless skill through the Agent SDK and returns a structured result.
+- **A runner** inside the sandbox: a small program that drives pi (through its RPC mode or TypeScript SDK) to run the stage's headless skill, and returns a structured result.
 - **Lifetime:** minutes for triage and review, up to a few hours for implementation. Heavy checks run in CI, not here (see [CI as the verifier](#ci-as-the-verifier)), so a sandbox of moderate size is enough. A run that needs input parks instead of ending (see [Parking](#parking)).
+
+#### Harness
+
+Runs use pi as their agent harness, not Claude Code directly:
+
+- **One session format for every provider.** A session is the same file whichever model runs it, and the model can change mid-session. Parking, resuming and handover work the same way for every stage and provider, and a step can move to a cheaper model without losing its session.
+- **Claude on the subscription.** pi reaches Claude through the Agent SDK, which draws on the plan's limits like Claude Code itself. Other providers use their own API keys or plans.
+- **Sessions built for moving.** A session records its working directory and resumes there (`pi --session <id>`). If that directory doesn't exist where it is resumed, `--fork` copies the session into the current directory. Sessions are trees, so going back to an earlier point loses nothing.
+- **Driven from outside.** An RPC mode and a TypeScript SDK for the runner, and a small kernel with extensions, the same structure the controller uses.
+- **Skills.** pi implements the Agent Skills specification, so the skills' `SKILL.md` files load as they are. Parts of the skills that rely on Claude Code plugin features (hooks, slash commands, subagents) become pi extensions.
 
 Runs are long and few: dozens a day, each lasting minutes to hours. A start-up time of tens of seconds doesn't matter, so the choice of sandbox can favour simplicity and isolation over start-up speed.
 
@@ -163,10 +173,10 @@ How many runs go at once is limited by the model budgets, not by compute: a subs
 
 Feedback goes to the session that asked for it, not to a new one. Starting a fresh session throws away everything the run had worked out; resuming keeps it. So a run of any stage (triage, approach, implementation, review) that needs input from a person **parks** instead of ending:
 
-1. **Park.** The run stops at its question. It pushes its branch, if it has one, and writes a run comment with the question and its session ID. The controller stops the VM rather than destroying it: a stopped VM keeps its disk, the checkout and the session transcript, and costs only its storage.
-2. **Answer on GitHub.** A trusted member replies on the issue or PR. The dispatcher maps the reply to "resume with this message", the core checks it like any other action, starts the VM again and resumes the same session with the reply as the next prompt (`claude -p --resume <id>`, or the Agent SDK's resume option). The run continues with its full context and parks again, or finishes.
-3. **Attach.** For a longer exchange the operator attaches instead: over SSH or the workspace manager, through the overlay, into a terminal session where the same conversation is already open (`claude --resume <id>`). When the operator detaches, the run parks again. A handover run is this case from the start.
-4. **Expire.** After a configurable time the VM is destroyed. The work survives as the pushed branch, and the session transcript is archived to object storage. A later resume restores the transcript into a fresh VM and resumes from it: Claude Code resumes from a session ID or from the path of a transcript file, and `CLAUDE_CONFIG_DIR` pins where transcripts live.
+1. **Park.** The run stops at its question. It pushes its branch, if it has one, and writes a run comment with the question and its session ID. The controller stops the VM rather than destroying it: a stopped VM keeps its disk, the checkout and the session file, and costs only its storage.
+2. **Answer on GitHub.** A trusted member replies on the issue or PR. The dispatcher maps the reply to "resume with this message", the core checks it like any other action, starts the VM again and resumes the same session with the reply as the next prompt (`pi --session <id>`, driven by the runner). The run continues with its full context and parks again, or finishes.
+3. **Take over.** For a longer exchange the operator takes the session into the editor instead (see [Handover in the editor](#handover-in-the-editor)), and the run VM stays stopped. A handover run is this case from the start. For a quick look without an editor, the operator can still attach over SSH through the overlay to a terminal where the session is open.
+4. **Expire.** After a configurable time the VM is destroyed. The work survives as the pushed branch, and the session file is archived to object storage. A later resume restores the session file into a fresh VM, under the same working directory, and resumes from it.
 
 Rules:
 
@@ -174,16 +184,35 @@ Rules:
 - **Only trusted replies resume a session,** with the same checks as any other action that starts work.
 - **Attaching changes nothing about isolation.** The VM keeps its network limits and credentials, and the operator never signs in inside it with personal credentials.
 - **A parked run holds its claim on the issue,** so no second run starts on it while it waits.
-- **One live process per session.** Each session has exactly one transcript and at most one process resuming it; a second reply that arrives while the session is running is queued for its next turn. Different sessions resume in parallel without limit.
+- **One live process per session.** Each session has exactly one session file and at most one process resuming it; a second reply that arrives while the session is running is queued for its next turn. Different sessions resume in parallel without limit.
 
-What a transcript doesn't carry has to be supplied again on resume:
+What a session file doesn't carry has to be supplied again on resume:
 
 - **Files:** parking always pushes the branch, work in progress included.
-- **Flags and configuration:** settings, MCP configuration, plugins and the permission mode are passed again by the runner, the same way each time.
-- **The CLI version:** the transcript format is internal, so a run pins its Claude Code version and resumes with the same one.
-- **Retention:** Claude Code deletes transcripts after 30 days by default; run VMs raise that limit, and a hook archives the transcript at the end of every turn rather than relying on a clean shutdown.
+- **Configuration:** settings, extensions, MCP configuration and the model are set again by the runner, the same way each time.
+- **Versions:** a run pins its pi version (and the Agent SDK version behind the Claude provider) and resumes with the same ones.
+- **Archiving:** the runner archives the session file at the end of every turn rather than relying on a clean shutdown.
 
-The archived transcripts are also the raw material for the [measures](#measures): cost and behaviour per stage, per run and per merged PR.
+The archived session files are also the raw material for the [measures](#measures): cost and behaviour per stage, per run and per merged PR.
+
+### Handover in the editor
+
+When the operator takes over a session, the session comes to the operator's own workspace; the operator doesn't go to the run VM. The editor stays connected to the one remote workspace it always uses, with one project per repo. Each taken session is a git worktree of that repo, under `.worktrees/<ref>` (ignored by git), and appears as a thread under the repo's project. Zed groups threads in linked worktrees under the main project, so there is no project per session.
+
+The piece that makes this work is **conveyor's own ACP adapter**, registered once in the editor on the workspace. It bridges the editor's Agent Client Protocol to pi's RPC mode, like the community `pi-acp` adapter it starts from, and adds conveyor's parts:
+
+- **Listing:** it lists the sessions conveyor has handed to the operator, from the controller, each with its worktree path. The editor shows them in its thread history.
+- **Opening:** when the operator opens one, it fetches the branch into the worktree, restores the session file and marks the session as taken. A reply on GitHub then queues instead of resuming the session in the run VM. Then it hands the session to pi.
+- **Releasing:** `/release` in the thread, or a push: the branch is pushed, the session file archived, the mark cleared, and the lifecycle continues (CI, review, merge-ready). Replies that arrived on GitHub meanwhile are shown first.
+
+Run VMs use the same user, home directory and worktree layout as the operator's workspace, so a session's recorded working directory exists on both sides and resumes without a fork.
+
+Rules:
+
+- **Only sessions that worked from trusted input can be taken.** The workspace holds the operator's credentials. Sessions that read an outsider's text stay in their VM.
+- **Model use while a session is taken counts as the operator's interactive use,** on the operator's own login.
+
+conveyor owns this adapter rather than waiting on the community one: `pi-acp` is a single-maintainer MVP that keeps its own mapping of sessions, and releases about every two months. The adapter is a fork of it (MIT), with generic fixes sent upstream. It works with any ACP client, not only Zed. Until it exists, a Zed terminal thread running `pi --session <id>` in the worktree is the stopgap.
 
 ### Sandbox providers
 
@@ -210,7 +239,7 @@ Other providers fit behind the same interface, if their trade-offs ever pay off:
 | Firecracker through a sandbox service of its own | microVM | hosts with `/dev/kvm` | Many short runs; not this workload. |
 | A workspace manager such as Coder, with templates for any of the above | depends on template | the workspace manager | If its attach and IDE access make handover better than SSH. |
 
-Coder's own agent features don't change this. Coder Tasks, which ran an agent such as Claude Code inside a workspace and could pause and resume it, was removed in 2026. Its replacement, Coder Agents, runs its own agent loop in Coder's control plane and only executes tools in the workspace. It keeps chat state in Coder's database, takes follow-up messages through an API, and holds the model credentials itself, which fits parking and the egress rules well. But it uses API keys, not a subscription login, and runs its own harness rather than Claude Code and the skills; Claude Code can only join as an experimental subagent that brings its own credentials. It is worth a test for the stages that run on API credits (triage, approach, review), not as the default.
+Coder's own agent features don't change this. Coder Tasks, which ran an agent such as Claude Code inside a workspace and could pause and resume it, was removed in 2026. Its replacement, Coder Agents, runs its own agent loop in Coder's control plane and only executes tools in the workspace. It keeps chat state in Coder's database, takes follow-up messages through an API, and holds the model credentials itself, which fits parking and the egress rules well. But it uses API keys, not a subscription login, and runs its own harness rather than pi and the skills; another agent can only join as an experimental subagent that brings its own credentials. It is worth a test for the stages that run on API credits (triage, approach, review), not as the default.
 
 ### Egress proxy
 
@@ -220,7 +249,7 @@ Every sandbox reaches the outside only through a proxy that:
 - **injects the model credentials**, so that a sandbox never holds a long-lived token it could leak to an issue author's prompt injection. The sandbox sees only a placeholder that the proxy replaces;
 - meters model usage per run, which feeds the budgets and the Cost field.
 
-Injecting credentials is documented for API keys: Claude Code supports a custom endpoint (`ANTHROPIC_BASE_URL`) that adds authentication, and Anthropic's self-hosted Claude apps gateway or LiteLLM can hold the key and meter use. Injecting a **subscription** login is not documented, and whether it is allowed is unclear. So:
+Injecting credentials is documented for API keys: Claude Code and the Agent SDK support a custom endpoint (`ANTHROPIC_BASE_URL`) that adds authentication, pi takes a base URL per provider, and Anthropic's self-hosted Claude apps gateway or LiteLLM can hold the key and meter use. Injecting a **subscription** login is not documented, and whether it is allowed is unclear. So:
 
 - **Stages that read untrusted text on their own** (triage, approach, review, the dispatcher) run on API credits, with the key injected by the proxy.
 - **Implementation runs** on a subscription either use injection once it is tested and known to be allowed, or hold the subscription token inside the VM. In the second case the VM's other limits carry the weight: only trusted text as input, egress through the allowlist, no other credentials, and destroyed after the run.
@@ -256,7 +285,7 @@ The skills are interactive: they ask the operator for modes, approvals and calls
 - `escalate` with a reason, framed as in [Escalation](#escalation-and-the-operator-view),
 - `give-up` with what was tried.
 
-These are blocks in the existing templates, switched by a profile key or an environment variable, so the knowledge isn't forked. A second difference: in conveyor the PR author is the bot, not the operator, so skills that pick their behaviour by "is this my PR" (like `review`'s take-over) need to treat the bot's PRs as the operator's.
+These are blocks in the existing templates, switched by a profile key or an environment variable, so the knowledge isn't forked. They run in pi like the interactive skills. A second difference: in conveyor the PR author is the bot, not the operator, so skills that pick their behaviour by "is this my PR" (like `review`'s take-over) need to treat the bot's PRs as the operator's.
 
 ## Stages in detail
 
@@ -394,7 +423,7 @@ conveyor is configured with one or more accounts, each mapped to the repo owners
 - **Subscription limits** (plan login): the plan's 5-hour and weekly windows, shared with the operator's interactive use.
 - **Monthly API credits** (API key from the Console organization linked to the plan), on plans that include them. Separate from the plan limits; requests stop when they run out. On a team plan the credits are pooled, so other members draw from the same balance.
 
-As of the support articles dated 30 October 2026, the Agent SDK and `claude -p` signed in with a plan draw from that plan's limits, and the monthly credits work with an API key from the linked Console organization. Runs of the Claude Code GitHub Action count as Claude Code usage and are not covered by the credits. Recheck before relying on this; the terms have changed several times in 2026.
+As of the support articles dated 30 October 2026, the Agent SDK and `claude -p` signed in with a plan draw from that plan's limits (pi reaches Claude through the Agent SDK), and the monthly credits work with an API key from the linked Console organization. Runs of the Claude Code GitHub Action count as Claude Code usage and are not covered by the credits. Recheck before relying on this; the terms have changed several times in 2026.
 
 Routing:
 
@@ -402,7 +431,7 @@ Routing:
 - **By stage:** triage, approach audits and review run on API credits (a capped budget that stops rather than charges); implementation runs on the subscription.
 - **Quota-aware:** the controller tracks each plan's windows from the usage the egress proxy meters, keeps a reserve for the operator's interactive work, and schedules implementation mostly outside working hours.
 - **Pooled credits:** a configured share per account, so that conveyor doesn't exhaust a balance that colleagues use too.
-- **Fallback:** a per-step model setting, so steps can move to cheaper providers (Gemini Flash, Kimi, GLM, or other hosted open models) if a budget runs short.
+- **Fallback:** a per-step model setting, so steps can move to cheaper providers (Gemini Flash, Kimi, GLM, or other hosted open models) if a budget runs short. Because pi keeps one session format, a parked session can resume on a different model.
 
 ## State in GitHub
 
@@ -465,7 +494,7 @@ Each step is usable on its own.
 4. **Triage acting**, plus the approach stage with its audit.
 5. **Autonomous implementation** for low-risk issues.
 6. **Review pass** on every PR, including ones from interactive sessions.
-7. **Parking and handover:** parked runs resumed by replies on GitHub or by attaching, and handover notes. Answering by reply can come earlier, as soon as runs exist that ask questions.
+7. **Parking and handover:** parked runs resumed by replies on GitHub, handover notes, and the ACP adapter for taking sessions into the editor. Answering by reply can come earlier, as soon as runs exist that ask questions.
 
 ## Measures
 
@@ -482,8 +511,10 @@ Each step is usable on its own.
 - Can the GitHub App merge PRs that change files in `.github/workflows`? Zuul's GitHub driver cannot.
 - Does Coder Agents work for the API-credit stages, with the skills, as a replacement for conveyor's own VM lifecycle there?
 - Do GitHub's blocked-by links work across repos, and across owners?
-- Does resuming from a restored transcript work with the Agent SDK as it does with the CLI?
+- How efficiently does pi's route through the Agent SDK use the plan's limits: how much of the prompt cache survives, and what fixed overhead does each call add?
+- Which parts of the skills depend on Claude Code plugin features, and need pi extensions?
+- Does Zed list and resume sessions from a custom ACP adapter in a remote project, with the agent running on the workspace? And how far does ACP v2, still in preview, change the adapter?
 - How large a share of pooled team credits conveyor may use, and whether it should have a Console organization of its own.
 - How headless variants of the skills are switched on: a profile key, an environment variable, or separate skills.
 - Whether the merge-chain step reuses the `merge` skill as is, or needs a headless variant.
-- Language for the controller and the runner. TypeScript fits both: the Agent SDK, Octokit and the skills' renderer are already in Node.
+- Language for the controller and the runner. TypeScript fits both: pi's SDK, the Agent SDK, Octokit and the skills' renderer are already in Node.
